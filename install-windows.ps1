@@ -258,8 +258,8 @@ if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt;
 fi
 file=$(mktemp)
 trap 'rm -f -- "$file"' EXIT
-curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 90 -o "$file" https://raw.githubusercontent.com/AmanJafi/petzy-installer/3a9c0b4c8f14980fa3f4f46b1e2e0cb60658ae20/install.sh
-echo "ac95e70453ad3200d5181edb1d3d4a58c0a3c1ff67d5022d115bef61fe206f69  $file" | sha256sum --check --status
+curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 90 -o "$file" https://raw.githubusercontent.com/AmanJafi/petzy-installer/239fbc525a6980c799f7207aab02228b501e4abe/install.sh
+echo "9006358d6e1dd77426623b9d88beacd3ff880ebe21ca8cc2ad24bcf889aa59bf  $file" | sha256sum --check --status
 bash "$file" --remote
 cd ~/.local/share/petzy-staging
 bin/petzyctl status
