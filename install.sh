@@ -14,6 +14,12 @@ readonly staging_hostname=api-staging.petzy.in
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
+usage() {
+  printf '%s\n' 'Usage: install.sh [--remote | --prepare]' \
+    '  --remote   Start staging and verify HTTPS through a configured Cloudflare Tunnel.' \
+    '  --prepare  Download and stage the release for update or restore.'
+}
+
 prompt() {
   local message=$1 target=$2
   IFS= read -rp "$message" "${target?}" <&3 2>&3 || die "Installation cancelled."
@@ -56,11 +62,13 @@ download() {
 }
 
 configure_tunnel() {
-  local state=$1 ctl=$2 hostname=$3 answer tunnel_token
+  local state=$1 ctl=$2 hostname=$3 remote=$4 answer tunnel_token
   [[ $hostname != "$local_hostname" && ! -e "$state/published" ]] || return 0
-  printf '\nOptional public access requires a named Cloudflare Tunnel with %s routed to http://edge:8080.\n' "$hostname"
-  prompt "Connect an already authorized tunnel now? [y/N] " answer
-  [[ $answer == [yY] || $answer == [yY][eE][sS] ]] || return 0
+  printf '\nRemote access requires a named Cloudflare Tunnel with %s routed to http://edge:8080.\n' "$hostname"
+  if ! $remote; then
+    prompt "Connect an already authorized tunnel now? [y/N] " answer
+    [[ $answer == [yY] || $answer == [yY][eE][sS] ]] || return 0
+  fi
   if [[ ! -e "$state/tunnel.token" ]]; then
     password_prompt "Cloudflare connector token: " tunnel_token
     [[ $tunnel_token =~ ^[A-Za-z0-9_+/=-]+$ ]] || die "Enter the connector token alone."
@@ -69,26 +77,31 @@ configure_tunnel() {
     unset tunnel_token
   fi
   if ! "$ctl" publish <&3; then
-    printf 'The local stack is running. Check the Cloudflare route, then retry with %s publish.\n' "$ctl" >&2
+    local message="The local stack is running. Check the Cloudflare route, then retry with $ctl publish."
+    if $remote; then die "$message"; fi
+    printf '%s\n' "$message" >&2
   fi
 }
 
 main() {
+  local prepare=false remote=false
+  case "${1:-}" in
+    "") ;;
+    --prepare) prepare=true; shift ;;
+    --remote) remote=true; shift ;;
+    -h|--help) usage; return ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  if [[ $# != 0 ]]; then usage >&2; exit 2; fi
+
   if [[ $(uname -s) != Linux ]] || ! grep -Eq '^ID="?ubuntu"?$' /etc/os-release; then
     die "Run this installer from Ubuntu. On Windows, open your Ubuntu WSL2 terminal."
   fi
   [[ $EUID != 0 ]] || die "Run as your normal Ubuntu user. The installer uses sudo for system dependencies."
 
-  local prepare=false
-  case "${1:-}" in
-    "") ;;
-    --prepare) prepare=true; shift ;;
-    *) die "Usage: install.sh [--prepare]" ;;
-  esac
-  [[ $# == 0 ]] || die "Usage: install.sh [--prepare]"
   local kernel wsl=false engine docker_help state ctl hostname github_token revision
-  kernel=$(uname -r)
-  case "${kernel,,}" in
+  kernel=$(uname -r | tr '[:upper:]' '[:lower:]')
+  case "$kernel" in
     *wsl2*)
       wsl=true
       docker_help="Start Docker Desktop in Windows, select Linux containers and enable this Ubuntu distro under Settings > Resources > WSL Integration. https://docs.docker.com/desktop/features/wsl/"
@@ -114,12 +127,19 @@ main() {
     hostname=$(sed -n 's/^STAGING_API_HOST=//p' "$state/site.env")
     printf 'Keeping the configured API hostname %s.\n' "$hostname"
   else
-    prompt "Staging API hostname [${staging_hostname}] (type local for local-only): " hostname
+    if $remote; then
+      prompt "Cloudflare API hostname [${staging_hostname}]: " hostname
+    else
+      prompt "Staging API hostname [${staging_hostname}] (type local for local-only): " hostname
+    fi
     hostname=${hostname:-$staging_hostname}
     if [[ $hostname == local ]]; then hostname=$local_hostname; fi
   fi
   [[ $hostname =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ &&
      ${#hostname} -le 253 ]] || die "Enter a DNS hostname such as api-staging.example.com."
+  if $remote && [[ $hostname == "$local_hostname" ]]; then
+    die "Remote access requires a configured Cloudflare API hostname. For an existing local installation, see docs/SELF_HOSTED_STAGING.md."
+  fi
 
   password_prompt "PETZY read-only GitHub token: " github_token
   [[ $github_token =~ ^[A-Za-z0-9_]+$ ]] ||
@@ -148,6 +168,7 @@ main() {
   if [[ $(readlink "$state/current") != "releases/$revision" ]]; then
     printf 'The existing release remains selected. Manage it with %s.\n' "$ctl"
     "$ctl" status
+    if $remote; then die "The downloaded release is staged. Back up the existing deployment and use petzyctl update before retrying."; fi
     return
   fi
 
@@ -159,7 +180,14 @@ main() {
       printf 'Docker is running. To enable startup later, run sudo systemctl enable docker.service.\n' >&2
   fi
 
-  configure_tunnel "$state" "$ctl" "$hostname"
+  configure_tunnel "$state" "$ctl" "$hostname" "$remote"
+  if $remote; then
+    local probe
+    [[ -f "$state/published" ]] &&
+      probe=$(curl -q --fail --silent --show-error --proto '=https' --max-time 10 "https://$hostname/health/live") &&
+      [[ $probe == '{"status":"alive"}' ]] ||
+      die "Public HTTPS verification failed. Check the Cloudflare route and $ctl status."
+  fi
   printf '\nPETZY staging is running.\n'
   if [[ -f "$state/published" ]]; then
     printf 'Public API: https://%s\n' "$hostname"
