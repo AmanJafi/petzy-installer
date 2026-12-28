@@ -7,8 +7,8 @@ umask 077
 readonly asset_api=https://api.github.com/repos/AmanJafi/PETZY/releases/assets
 readonly bundle_asset=951790370
 readonly bundle_sha=553003cac483a8ac94497260b439c95f2f1fd81b1ed358826754879024d17e51
-readonly installer_asset=951773425
-readonly installer_sha=56a6a23bd645b98e16e18e43b0483aba666fe94763f3b794d76880461ee6450c
+readonly installer_asset=960475250
+readonly installer_sha=50ec0aa4ced9d2ed246ede153af55eebd37a4d6557efef5fd2cad7402cf1c42c
 readonly local_hostname=api-staging.example.invalid
 readonly staging_hostname=api-staging.petzy.in
 
