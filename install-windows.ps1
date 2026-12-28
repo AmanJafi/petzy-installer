@@ -1,0 +1,181 @@
+# PETZY central staging. Run in an elevated console under the Windows account that owns WSL.
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Get-PetzyUbuntu {
+    $entries = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue
+    foreach ($entry in $entries) {
+        $item = Get-ItemProperty -LiteralPath $entry.PSPath
+        if ($item.DistributionName -match '^Ubuntu([-.][A-Za-z0-9.-]+)?$') {
+            $item
+        }
+    }
+}
+
+function Select-PetzyDistribution($Distributions, $SavedName) {
+    if ($SavedName) {
+        if ($SavedName -notin $Distributions.DistributionName) {
+            throw "The saved PETZY distro $SavedName is missing. Check the Windows account and wsl.exe --list --verbose before restoring."
+        }
+        return $SavedName
+    }
+    if ($Distributions.Count -eq 1) { return $Distributions[0].DistributionName }
+    $names = $Distributions.DistributionName -join ', '
+    $choice = Read-Host "Choose the Ubuntu distro for PETZY ($names). For an existing server choose its original distro"
+    if ($choice -notin $Distributions.DistributionName) { throw 'Enter one of the listed names.' }
+    return $choice
+}
+
+function Get-PetzyDesktop {
+    @(
+        (Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Docker\Docker\Docker Desktop.exe')
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+
+function Install-PetzyDesktop {
+    $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
+        'AMD64' { 'amd64' }
+        'ARM64' { 'arm64' }
+        default { throw 'Run the 64-bit Windows console on x64 or ARM64 Windows.' }
+    }
+    $file = Join-Path $env:TEMP ("petzy-docker-" + [guid]::NewGuid() + '.exe')
+    try {
+        Write-Host 'Downloading Docker Desktop from Docker. Complete its setup and review the license when prompted.'
+        Invoke-WebRequest -UseBasicParsing -Uri "https://desktop.docker.com/win/main/$arch/Docker%20Desktop%20Installer.exe" -OutFile $file
+        $signature = Get-AuthenticodeSignature -FilePath $file
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '^CN="?Docker,? Inc\.?"?(,|$)') {
+            throw 'Docker installer signature verification failed.'
+        }
+        $result = Start-Process -FilePath $file -ArgumentList 'install','--backend=wsl-2' -Wait -PassThru
+        if ($result.ExitCode -eq 3010) { throw 'Restart Windows and run this same command again.' }
+        if ($result.ExitCode -ne 0) { throw "Docker Desktop setup exited with $($result.ExitCode)." }
+    } finally {
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-PetzyWindows {
+    $user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Open Command Prompt as administrator under your own Windows account and run the same command.'
+    }
+    $base = Join-Path $env:LOCALAPPDATA 'PETZY-Staging'
+    New-Item -ItemType Directory -Path $base -Force | Out-Null
+    $record = Join-Path $base 'distribution.txt'
+    $saved = if (Test-Path -LiteralPath $record) { (Get-Content -Raw -LiteralPath $record).Trim() }
+    $wsl = Join-Path $env:WINDIR 'System32\wsl.exe'
+    if (-not (Test-Path -LiteralPath $wsl)) { throw 'Update Windows to a current Windows 11 build with wsl.exe.' }
+
+    $vm = Get-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform
+    if ($vm.State -ne 'Enabled') {
+        if ($vm.State -ne 'EnablePending') {
+            Enable-WindowsOptionalFeature -Online -FeatureName VirtualMachinePlatform -All -NoRestart | Out-Null
+            & $wsl --install --no-distribution
+            if ($LASTEXITCODE -notin 0,3010) { throw 'WSL installation failed. Check Windows Update and hardware virtualization.' }
+        }
+        throw 'Windows needs a restart to enable virtualization. Reboot, sign in and run the same command.'
+    }
+    $versionText = ((& $wsl --version) -join ' ') -replace "`0",''
+    if ($LASTEXITCODE -ne 0 -or $versionText -notmatch '(\d+\.\d+\.\d+)' -or [version]$Matches[1] -lt [version]'2.1.5') {
+        & $wsl --update --web-download
+        if ($LASTEXITCODE -ne 0) { throw 'WSL update failed. Check Windows Update and restart Windows.' }
+    }
+    $distros = @(Get-PetzyUbuntu)
+    if (!$saved -and !$distros.Count) {
+        Write-Host 'Installing Ubuntu 24.04. Create your Linux username and password when prompted.'
+        & $wsl --install -d Ubuntu-24.04 --web-download --no-launch
+        if ($LASTEXITCODE -eq 3010) { throw 'Reboot Windows and run this command again.' }
+        if ($LASTEXITCODE -ne 0) { throw 'Ubuntu installation failed. Review the WSL error above.' }
+        & $wsl -d Ubuntu-24.04 --exec true
+        if ($LASTEXITCODE -ne 0) { throw 'Finish Ubuntu first launch, then run this command again.' }
+        $distros = @(Get-PetzyUbuntu)
+    }
+    if (!$distros.Count) { throw 'Ubuntu registration is incomplete. Launch Ubuntu from Start, finish account creation and retry.' }
+    $distro = Select-PetzyDistribution $distros $saved
+    Write-Host "Using $distro. Complete Ubuntu account creation if prompted."
+    $selected = $distros | Where-Object { $_.DistributionName -eq $distro }
+    if ($selected.Version -eq 1) {
+        throw "Back up the WSL1 distro before conversion. Run wsl.exe --set-version $distro 2 and retry."
+    }
+    & $wsl -d $distro --exec bash -c 'test $(id -u) -ne 0'
+    if ($LASTEXITCODE -ne 0) { throw "Open $distro and finish setting up a regular Ubuntu user with sudo, then retry." }
+    Set-Content -LiteralPath $record -Value $distro -Encoding ASCII
+
+    $desktop = Get-PetzyDesktop
+    if (!$desktop) {
+        Install-PetzyDesktop
+        $desktop = Get-PetzyDesktop
+        if (!$desktop) { throw 'Docker Desktop setup did not complete. Finish installation and retry.' }
+    }
+    if (!(Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
+        Start-Process -FilePath $desktop
+    }
+    Write-Host "Waiting up to 10 minutes for Docker. In Docker Desktop enable Linux containers and Settings > Resources > WSL Integration > $distro. Apply changes."
+    $ready = $false
+    $deadline = (Get-Date).AddMinutes(10)
+    do {
+        & $wsl -d $distro --exec bash -c 'timeout 12 docker --host unix:///var/run/docker.sock info --format {{.OperatingSystem}} 2>/dev/null | grep -Fxq Docker\ Desktop && docker compose version >/dev/null'
+        if ($LASTEXITCODE -eq 0) { $ready = $true; break }
+        Start-Sleep -Seconds 5
+    } while ((Get-Date) -lt $deadline)
+    if (!$ready) { throw "Docker Desktop is unavailable inside $distro. Check WSL integration and retry." }
+
+    Write-Host 'Use a hostname routed in Cloudflare Tunnel to http://edge:8080. Sign in with your read-only PETZY GitHub token when prompted.'
+    if (!(Resolve-DnsName -Name api-staging.petzy.in -Type A -ErrorAction SilentlyContinue)) {
+        Write-Warning 'api-staging.petzy.in has no DNS answer here. Enter an active tunnel hostname matching your app build or configure DNS first.'
+    }
+    $install = @'
+set -euo pipefail
+cd ~
+if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then
+    sudo apt-get update
+    sudo apt-get install -y curl ca-certificates
+fi
+file=$(mktemp)
+trap 'rm -f -- "$file"' EXIT
+curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 90 -o "$file" https://raw.githubusercontent.com/AmanJafi/petzy-installer/3a9c0b4c8f14980fa3f4f46b1e2e0cb60658ae20/install.sh
+echo "ac95e70453ad3200d5181edb1d3d4a58c0a3c1ff67d5022d115bef61fe206f69  $file" | sha256sum --check --status
+bash "$file" --remote
+cd ~/.local/share/petzy-staging
+bin/petzyctl status
+host=$(sed -n 's/^STAGING_API_HOST=//p' site.env)
+for path in health/ready api/v1/admin api/v1/payments/webhooks/mock; do
+    code=$(curl -q -sS --max-time 12 -o /dev/null -w '%{http_code}' "https://$host/$path")
+    if [[ $code != 404 ]]; then
+        echo "Unexpected public route response for $path ($code). Stopping ingress." >&2
+        bin/petzyctl unpublish
+        exit 1
+    fi
+done
+'@
+    # Pass one static script without PowerShell 5.1 rewriting nested quotes or consuming the terminal.
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($install.Replace("`r",'')))
+    & $wsl -d $distro --exec bash -c "bash <(echo $encoded | base64 -d)"
+    if ($LASTEXITCODE -ne 0) { throw 'Remote setup failed. Review the error above and rerun the same command after correcting it.' }
+
+    $linuxHome = (& $wsl -d $distro --exec printenv HOME | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $linuxHome -notmatch '^/home/[a-z_][a-z0-9_-]*$') { throw 'Cannot locate the PETZY management command.' }
+    $launcher = "$linuxHome/.local/share/petzy-staging/bin/petzyctl"
+    $watchdog = Join-Path $base 'setup-staging-windows.ps1'
+    $helper = & $wsl -d $distro --exec base64 -w0 "$linuxHome/.local/share/petzy-staging/current/scripts/setup-staging-windows.ps1"
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to read the installed startup helper.' }
+    [IO.File]::WriteAllBytes($watchdog, [Convert]::FromBase64String($helper))
+    if ((Get-FileHash -LiteralPath $watchdog -Algorithm SHA256).Hash -ne '6bbd315e9013300bbc3d3a6eba3452cbfc54eec8cf1a55f2c08341742afaf307') {
+        throw 'The startup helper differs from the approved release.'
+    }
+    & $watchdog -Distribution $distro -Launcher $launcher
+    $taskName = "PETZY Staging ($distro)"
+    $task = Get-ScheduledTask -TaskName $taskName
+    if ($task.Actions.Count -ne 1) { throw 'Unexpected watchdog configuration.' }
+    # Use the same local-script policy after sign-in as during setup.
+    $action = New-ScheduledTaskAction -Execute $task.Actions[0].Execute -Argument ("-ExecutionPolicy RemoteSigned " + $task.Actions[0].Arguments)
+    Set-ScheduledTask -TaskName $taskName -Action $action | Out-Null
+    if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
+        Start-ScheduledTask -TaskName $taskName
+    }
+    Write-Host "PETZY HTTPS checks passed. Status command: wsl.exe -d $distro --exec $launcher status"
+}
+
+Install-PetzyWindows
