@@ -130,6 +130,65 @@ function Install-PetzyDesktop {
     }
 }
 
+function Invoke-PetzyUbuntuScript($WslPath, $DistroName, $ScriptText) {
+    # Keep terminal input available for prompts and preserve quotes in Windows PowerShell 5.1.
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($ScriptText.Replace("`r",'')))
+    & $WslPath -d $DistroName --exec /bin/bash -c "bash <(echo $encoded | base64 -d)"
+}
+
+function Wait-PetzyDocker($WslPath, $DistroName) {
+    $probe = @'
+set -eu
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+if ! command -v docker >/dev/null; then
+    echo 'Docker CLI missing in Ubuntu. Enable WSL integration for this distro.'
+    exit 10
+fi
+if ! test -S /var/run/docker.sock; then
+    echo 'Docker socket missing. Select the WSL 2 engine and enable integration for this distro.'
+    exit 11
+fi
+if ! test -w /var/run/docker.sock; then
+    echo 'Ubuntu user cannot access the Docker socket. Reapply Docker Desktop WSL integration.'
+    exit 12
+fi
+# Use the same local socket and clean environment as the deployed launcher.
+docker_local() {
+    timeout -k 2 12 env -i PATH="$PATH" HOME="$HOME" docker --host unix:///var/run/docker.sock "$@"
+}
+if ! engine=$(docker_local info --format '{{.OperatingSystem}}|{{.OSType}}|{{.ServerVersion}}' 2>&1); then
+    echo "Engine unavailable or timed out. ${engine:0:240}"
+    exit 13
+fi
+if [[ $engine != 'Docker Desktop|linux|'* ]]; then
+    echo "Expected Docker Desktop with Linux containers. Received $engine"
+    exit 14
+fi
+if ! compose=$(docker_local compose version --short 2>&1); then
+    echo "Docker Compose unavailable. Update Docker Desktop. ${compose:0:240}"
+    exit 15
+fi
+echo "Ready. $engine, Compose $compose"
+'@
+    Write-Host "Checking Docker inside $DistroName. In Docker Desktop select the WSL 2 engine, Linux containers and Settings > Resources > WSL Integration > $DistroName > Apply."
+    $deadline = (Get-Date).AddMinutes(10)
+    do {
+        $report = (Invoke-PetzyUbuntuScript $WslPath $DistroName $probe | Out-String).Trim()
+        $result = $LASTEXITCODE
+        if ($result -eq 0 -and $report -match 'Ready\. Docker Desktop\|linux\|') {
+            Write-Host $report
+            return
+        }
+        if (!$report) { $report = "WSL check failed with exit code $result. Check the Ubuntu startup message." }
+        $remaining = [Math]::Max(0, [int]($deadline - (Get-Date)).TotalSeconds)
+        Write-Host "[$DistroName] $report"
+        if ($remaining -le 0) { break }
+        Write-Host "Retrying in 10 seconds ($remaining seconds left). Press Ctrl+C to stop."
+        Start-Sleep -Seconds 10
+    } while ((Get-Date) -lt $deadline)
+    throw "Docker check failed in $DistroName. $report"
+}
+
 function Install-PetzyWindows {
     $user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $user.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -183,15 +242,7 @@ function Install-PetzyWindows {
     if (!(Get-Process -Name 'Docker Desktop' -ErrorAction SilentlyContinue)) {
         Start-Process -FilePath $desktop
     }
-    Write-Host "Waiting up to 10 minutes for Docker. In Docker Desktop enable Linux containers and Settings > Resources > WSL Integration > $distro. Apply changes."
-    $ready = $false
-    $deadline = (Get-Date).AddMinutes(10)
-    do {
-        & $wsl -d $distro --exec bash -c 'timeout 12 docker --host unix:///var/run/docker.sock info --format {{.OperatingSystem}} 2>/dev/null | grep -Fxq Docker\ Desktop && docker compose version >/dev/null'
-        if ($LASTEXITCODE -eq 0) { $ready = $true; break }
-        Start-Sleep -Seconds 5
-    } while ((Get-Date) -lt $deadline)
-    if (!$ready) { throw "Docker Desktop is unavailable inside $distro. Check WSL integration and retry." }
+    Wait-PetzyDocker $wsl $distro
 
     Write-Host 'Use a hostname routed in Cloudflare Tunnel to http://edge:8080. Sign in with your read-only PETZY GitHub token when prompted.'
     if (!(Resolve-DnsName -Name api-staging.petzy.in -Type A -ErrorAction SilentlyContinue)) {
@@ -222,9 +273,7 @@ for path in health/ready api/v1/admin api/v1/payments/webhooks/mock; do
     fi
 done
 '@
-    # Pass one static script without PowerShell 5.1 rewriting nested quotes or consuming the terminal.
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($install.Replace("`r",'')))
-    & $wsl -d $distro --exec bash -c "bash <(echo $encoded | base64 -d)"
+    Invoke-PetzyUbuntuScript $wsl $distro $install
     if ($LASTEXITCODE -ne 0) { throw 'Remote setup failed. Review the error above and rerun the same command after correcting it.' }
 
     $linuxHome = (& $wsl -d $distro --exec printenv HOME | Out-String).Trim()
