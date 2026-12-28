@@ -29,13 +29,24 @@ function Select-PetzyDistribution($Distributions, $SavedName) {
 
 function Initialize-PetzyAccount($WslPath, $DistroName) {
     # Query directly so a WSL launch failure cannot be mistaken for a root login.
-    $uid = (& $WslPath -d $DistroName --exec id -u | Out-String).Trim()
+    $uid = (& $WslPath -d $DistroName --exec /usr/bin/id -u | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $uid -notmatch '^[0-9]+$') {
         throw "Ubuntu could not report its user ID. Run wsl.exe -d $DistroName and check the startup message."
     }
+    # Direct WSL launches can omit /usr/sbin. Give dpkg its full system PATH too.
+    $tools = 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; test -x /usr/sbin/useradd && test -x /usr/bin/passwd && test -x /usr/bin/sudo'
+    & $WslPath -d $DistroName --user root --exec /bin/sh -c $tools
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'Installing missing Ubuntu account tools and sudo.'
+        $repair = 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; apt-get update && apt-get install -y --reinstall passwd sudo'
+        & $WslPath -d $DistroName --user root --exec /bin/sh -c $repair
+        if ($LASTEXITCODE -ne 0) { throw 'Ubuntu package installation failed. Check the apt error above and retry.' }
+        & $WslPath -d $DistroName --user root --exec /bin/sh -c $tools
+        if ($LASTEXITCODE -ne 0) { throw 'Ubuntu account tools are still missing after installation.' }
+    }
     if ($uid -ne '0') { return }
 
-    $accounts = @(& $WslPath -d $DistroName --user root --exec getent passwd)
+    $accounts = @(& $WslPath -d $DistroName --user root --exec /usr/bin/getent passwd)
     if ($LASTEXITCODE -ne 0) { throw 'Unable to list Ubuntu accounts.' }
     $users = @(
         foreach ($line in $accounts) {
@@ -50,7 +61,7 @@ function Initialize-PetzyAccount($WslPath, $DistroName) {
             Read-Host "Select the existing Ubuntu account for PETZY ($($users -join ', '))"
         }
         if ($name -notin $users -or $name -cnotmatch '^[a-z_][a-z0-9_-]*$') { throw 'Invalid Ubuntu account selection.' }
-        $groups = (& $WslPath -d $DistroName --user root --exec id -nG $name | Out-String).Trim()
+        $groups = (& $WslPath -d $DistroName --user root --exec /usr/bin/id -nG $name | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or 'sudo' -notin ($groups -split '\s+')) {
             throw "The existing Ubuntu user $name needs sudo access. Select a sudo-enabled account for setup."
         }
@@ -60,12 +71,12 @@ function Initialize-PetzyAccount($WslPath, $DistroName) {
             $name = Read-Host 'New Ubuntu username [petzy]'
             if (!$name) { $name = 'petzy' }
         } until ($name -cmatch '^[a-z][a-z0-9_-]{0,30}$')
-        & $WslPath -d $DistroName --user root --exec useradd --create-home --shell /bin/bash --groups sudo $name
+        & $WslPath -d $DistroName --user root --exec /usr/sbin/useradd --create-home --shell /bin/bash --groups sudo $name
         if ($LASTEXITCODE -ne 0) { throw "Ubuntu could not create $name. Check the error above." }
     }
 
     # A cancelled password prompt leaves a locked account. Confirm before setting a password on an existing account.
-    $status = (& $WslPath -d $DistroName --user root --exec passwd -S $name | Out-String).Trim()
+    $status = (& $WslPath -d $DistroName --user root --exec /usr/bin/passwd -S $name | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw 'Unable to verify the Ubuntu account.' }
     if (!$users.Count -or $status -match '^\S+\s+(L|NP)\s') {
         if ($users.Count) {
@@ -73,7 +84,7 @@ function Initialize-PetzyAccount($WslPath, $DistroName) {
             if ($answer -notin 'y','yes') { throw 'Choose a usable Ubuntu account before retrying.' }
         }
         Write-Host "Choose a Linux password for $name. Type it twice. No characters will appear."
-        & $WslPath -d $DistroName --user root --exec passwd $name
+        & $WslPath -d $DistroName --user root --exec /usr/bin/passwd $name
         if ($LASTEXITCODE -ne 0) { throw 'Password setup was interrupted. Rerun this installer to resume.' }
     }
     Write-Host "Setting $name as the default user for $DistroName."
@@ -84,7 +95,7 @@ function Initialize-PetzyAccount($WslPath, $DistroName) {
         & $WslPath --manage $DistroName --set-default-user $name
         if ($LASTEXITCODE -ne 0) { throw "WSL could not set $name as the default account for $DistroName." }
     }
-    $actual = (& $WslPath -d $DistroName --exec id -un | Out-String).Trim()
+    $actual = (& $WslPath -d $DistroName --exec /usr/bin/id -un | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $actual -cne $name) {
         throw "Ubuntu still reports a different default user. Check the [user] setting in /etc/wsl.conf for $DistroName."
     }
@@ -188,6 +199,7 @@ function Install-PetzyWindows {
     }
     $install = @'
 set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 cd ~
 if ! command -v curl >/dev/null || ! test -s /etc/ssl/certs/ca-certificates.crt; then
     sudo apt-get update
