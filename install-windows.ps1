@@ -27,6 +27,69 @@ function Select-PetzyDistribution($Distributions, $SavedName) {
     return $choice
 }
 
+function Initialize-PetzyAccount($WslPath, $DistroName) {
+    # Query directly so a WSL launch failure cannot be mistaken for a root login.
+    $uid = (& $WslPath -d $DistroName --exec id -u | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $uid -notmatch '^[0-9]+$') {
+        throw "Ubuntu could not report its user ID. Run wsl.exe -d $DistroName and check the startup message."
+    }
+    if ($uid -ne '0') { return }
+
+    $accounts = @(& $WslPath -d $DistroName --user root --exec getent passwd)
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to list Ubuntu accounts.' }
+    $users = @(
+        foreach ($line in $accounts) {
+            $fields = $line -split ':'
+            if ($fields.Count -eq 7 -and [int]$fields[2] -ge 1000 -and [int]$fields[2] -lt 60000 -and $fields[5] -like '/home/*') {
+                $fields[0]
+            }
+        }
+    )
+    if ($users.Count) {
+        $name = if ($users.Count -eq 1) { $users[0] } else {
+            Read-Host "Select the existing Ubuntu account for PETZY ($($users -join ', '))"
+        }
+        if ($name -notin $users -or $name -cnotmatch '^[a-z_][a-z0-9_-]*$') { throw 'Invalid Ubuntu account selection.' }
+        $groups = (& $WslPath -d $DistroName --user root --exec id -nG $name | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or 'sudo' -notin ($groups -split '\s+')) {
+            throw "The existing Ubuntu user $name needs sudo access. Select a sudo-enabled account for setup."
+        }
+    } else {
+        Write-Host 'Ubuntu needs a regular account. This account will have sudo access and run PETZY.'
+        do {
+            $name = Read-Host 'New Ubuntu username [petzy]'
+            if (!$name) { $name = 'petzy' }
+        } until ($name -cmatch '^[a-z][a-z0-9_-]{0,30}$')
+        & $WslPath -d $DistroName --user root --exec useradd --create-home --shell /bin/bash --groups sudo $name
+        if ($LASTEXITCODE -ne 0) { throw "Ubuntu could not create $name. Check the error above." }
+    }
+
+    # A cancelled password prompt leaves a locked account. Confirm before setting a password on an existing account.
+    $status = (& $WslPath -d $DistroName --user root --exec passwd -S $name | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to verify the Ubuntu account.' }
+    if (!$users.Count -or $status -match '^\S+\s+(L|NP)\s') {
+        if ($users.Count) {
+            $answer = Read-Host "The Ubuntu account $name is locked or lacks a password. Set a password for it now? [y/N]"
+            if ($answer -notin 'y','yes') { throw 'Choose a usable Ubuntu account before retrying.' }
+        }
+        Write-Host "Choose a Linux password for $name. Type it twice. No characters will appear."
+        & $WslPath -d $DistroName --user root --exec passwd $name
+        if ($LASTEXITCODE -ne 0) { throw 'Password setup was interrupted. Rerun this installer to resume.' }
+    }
+    Write-Host "Setting $name as the default user for $DistroName."
+    & $WslPath --manage $DistroName --set-default-user $name
+    if ($LASTEXITCODE -ne 0) {
+        & $WslPath --update --web-download
+        if ($LASTEXITCODE -ne 0) { throw 'WSL update failed. Review the error and retry.' }
+        & $WslPath --manage $DistroName --set-default-user $name
+        if ($LASTEXITCODE -ne 0) { throw "WSL could not set $name as the default account for $DistroName." }
+    }
+    $actual = (& $WslPath -d $DistroName --exec id -un | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $actual -cne $name) {
+        throw "Ubuntu still reports a different default user. Check the [user] setting in /etc/wsl.conf for $DistroName."
+    }
+}
+
 function Get-PetzyDesktop {
     @(
         (Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'),
@@ -88,8 +151,6 @@ function Install-PetzyWindows {
         & $wsl --install -d Ubuntu-24.04 --web-download --no-launch
         if ($LASTEXITCODE -eq 3010) { throw 'Reboot Windows and run this command again.' }
         if ($LASTEXITCODE -ne 0) { throw 'Ubuntu installation failed. Review the WSL error above.' }
-        & $wsl -d Ubuntu-24.04 --exec true
-        if ($LASTEXITCODE -ne 0) { throw 'Finish Ubuntu first launch, then run this command again.' }
         $distros = @(Get-PetzyUbuntu)
     }
     if (!$distros.Count) { throw 'Ubuntu registration is incomplete. Launch Ubuntu from Start, finish account creation and retry.' }
@@ -99,8 +160,7 @@ function Install-PetzyWindows {
     if ($selected.Version -eq 1) {
         throw "Back up the WSL1 distro before conversion. Run wsl.exe --set-version $distro 2 and retry."
     }
-    & $wsl -d $distro --exec bash -c 'test $(id -u) -ne 0'
-    if ($LASTEXITCODE -ne 0) { throw "Open $distro and finish setting up a regular Ubuntu user with sudo, then retry." }
+    Initialize-PetzyAccount $wsl $distro
     Set-Content -LiteralPath $record -Value $distro -Encoding ASCII
 
     $desktop = Get-PetzyDesktop
